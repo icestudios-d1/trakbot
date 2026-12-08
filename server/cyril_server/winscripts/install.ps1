@@ -353,17 +353,6 @@ if (Test-Path $regKey) {
     Remove-Item -Recurse -Force $regKey -ErrorAction SilentlyContinue
 }
 
-# 6b. "NetMon Sign In" on every user's desktop: the backup sign-in page the agent serves on this PC, for days the office
-#     sign-in site (or Cloudflare) is down. Only the time of the click is recorded.
-Quiet {
-    $desk = [Environment]::GetFolderPath("CommonDesktopDirectory")
-    if ($desk) {
-        Set-Content -Path (Join-Path $desk "NetMon Sign In.url") -Encoding ASCII -Force -ErrorAction Stop `
-            -Value "[InternetShortcut]`r`nURL=http://127.0.0.1:7077/signin`r`n"
-        Ok "Desktop shortcut 'NetMon Sign In' (backup sign-in for when the office site is down)"
-    }
-}
-
 # 7. Start it now, then confirm the server really receives reports -------------------------------------
 $since = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 5
 if (-not (Get-Process -Name $procName -ErrorAction SilentlyContinue)) { Start-ScheduledTask -TaskName $taskName }

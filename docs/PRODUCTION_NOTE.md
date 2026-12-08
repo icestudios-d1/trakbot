@@ -325,8 +325,8 @@ If the fetch throws (connection refused) Cyril is not running on that computer.
 sign-in time.
 
 **What NetMon does:** the agent serves a one-button page on the PC itself, `http://127.0.0.1:7077/signin` (the same local
-listener the OMS Ping uses). The Windows installer puts a **NetMon Sign In** shortcut on every user's desktop (the uninstaller
-removes it). On Macs, bookmark the address. Because the page is served by the PC itself, it works with the OMS down,
+listener the OMS Ping uses). Nothing is added to the desktop or Start menu: share the link with staff when it is needed.
+Because the page is served by the PC itself, it works with the OMS down,
 Cloudflare down, the Cyril server down, or no internet at all.
 
 - **What is captured:** only the time of the click (with the PC's time zone), plus the login and device that every report already
