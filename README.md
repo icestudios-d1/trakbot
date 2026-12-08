@@ -209,6 +209,11 @@ the agent's code changed). PCs and Macs then update themselves from the server. 
 - `GET http://127.0.0.1:7077/oms/ping` lets the sign-in site check that Cyril is installed. Only `https://office.icestudios.in` (built in) and origins listed in
   `CYRIL_OMS_ORIGINS` can read the answer. The same local port no longer accepts URL reports from web pages (extension only).
   Details: `docs/PRODUCTION_NOTE.md` §6 and §7.
+- **Backup sign-in.** When the OMS or Cloudflare is down, staff open **NetMon Sign In** (a desktop shortcut the Windows installer adds,
+  or `http://127.0.0.1:7077/signin`) and click *Sign in*. Only the time is recorded (first click of the day). It is served by the agent on the
+  PC itself, so it works even with no internet; it reaches the Cyril server when that is reachable. The OMS reads it in the
+  OMS Ping (`signin`) and from `GET /api/oms/signin` (token `CYRIL_OMS_TOKEN`) and uses it instead of its own sign-in time.
+  Details: `docs/PRODUCTION_NOTE.md` §7a.
 
 ### Silent install
 

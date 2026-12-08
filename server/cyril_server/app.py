@@ -51,6 +51,8 @@ SUPER_COOKIE = "cyril_super"
 # agents also have it built in. Set CYRIL_OMS_ORIGINS (comma separated) to list others.
 OMS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("CYRIL_OMS_ORIGINS", "https://office.icestudios.in").split(",")
                if o.strip()]
+# The OMS's back end reads backup sign-ins (GET /api/oms/signin) with this token. Unset = that endpoint is closed.
+OMS_TOKEN = os.environ.get("CYRIL_OMS_TOKEN", "")
 # Agents seal what they collect to this server's public key (agent/cyril_agent/seal.py): the queue on the PC and the
 # bytes on the wire are ciphertext that only this process can open. Set CYRIL_REQUIRE_SEALED=1 once every PC has
 # updated, to refuse unsealed (old-style) uploads.
@@ -137,6 +139,15 @@ def admin(request: Request, authorization: str | None = Header(None)):
 
 def agent(x_api_key: str | None = Header(None)):
     _check(x_api_key, AGENT_KEY)
+
+
+def oms(authorization: str | None = Header(None)):
+    """The OMS back end (CYRIL_OMS_TOKEN) or an admin, as a Bearer header."""
+    tok = (authorization or "").removeprefix("Bearer ")
+    for want in (OMS_TOKEN, ADMIN_TOKEN):
+        if want and tok and hmac.compare_digest(tok, want):
+            return
+    raise HTTPException(401, "unauthorized")
 
 
 # ---------------------------------------------------------------- ingest
@@ -1236,6 +1247,56 @@ def agent_status(s: AgentStatusIn):
         c.execute("INSERT INTO agent_status(device,user,ts,info) VALUES(?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
                   "user=excluded.user, ts=excluded.ts, info=excluded.info", (s.device, s.user, time.time(), blob))
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- backup sign-in (OMS down)
+_DATE = r"^\d{4}-\d{2}-\d{2}$"
+
+
+class SigninIn(BaseModel):
+    user: str = Field(min_length=1, max_length=128)
+    device: str = Field(min_length=1, max_length=128)
+    date: str = Field(pattern=_DATE)          # the PC's local date of the click
+    ts: float                                  # the PC's clock at the click
+    tz: str = Field(default="", max_length=8)  # "+05:30"
+    sent_at: float | None = None               # the PC's clock when it sent this (for the skew)
+
+
+@app.post("/api/agent/signin", dependencies=[Depends(agent)])
+def agent_signin(b: SigninIn):
+    """An employee clicked "Sign in" on the agent's local page because the OMS was down. The earliest click of the
+    day is kept; a later one (another PC, a retry) never moves it."""
+    now = time.time()
+    skew = round(now - b.sent_at, 1) if b.sent_at else None
+    with db.conn() as c:
+        c.execute("INSERT INTO signins(user,date,device,ts,tz,received,skew) VALUES(?,?,?,?,?,?,?) "
+                  "ON CONFLICT(user,date) DO UPDATE SET device=excluded.device, ts=excluded.ts, tz=excluded.tz, "
+                  "received=excluded.received, skew=excluded.skew WHERE excluded.ts < signins.ts",
+                  (b.user, b.date, b.device, b.ts, b.tz, now, skew))
+    return {"ok": True}
+
+
+def _signin_out(r) -> dict:
+    from datetime import timezone
+    m = re.fullmatch(r"([+-])(\d{2}):(\d{2})", r["tz"] or "")
+    tz = timezone((1 if m.group(1) == "+" else -1) * timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))) if m else None
+    return {"user": r["user"], "date": r["date"], "device": r["device"], "time": r["ts"],   # iso: in the PC's own zone
+            "iso": datetime.fromtimestamp(r["ts"], tz).astimezone(tz).isoformat(timespec="seconds"), "tz": r["tz"],
+            "received": r["received"], "clock_skew_seconds": r["skew"]}
+
+
+@app.get("/api/oms/signin", dependencies=[Depends(oms)])
+def oms_signin(date: str = Query(pattern=_DATE), user: str | None = Query(None, max_length=128)):
+    """For the OMS back end: the backup sign-in of one login on a date ({"found": false} if none), or, without
+    `user`, every backup sign-in on that date. `time` is a Unix timestamp; `clock_skew_seconds` is how far the PC's
+    clock was behind (+) or ahead (-) of this server when it sent it (null if it could not tell); treat a large
+    value with suspicion."""
+    with db.conn() as c:
+        if user is not None:
+            r = c.execute("SELECT * FROM signins WHERE user=? AND date=?", (user, date)).fetchone()
+            return {"found": True, **_signin_out(r)} if r else {"found": False, "user": user, "date": date}
+        rows = c.execute("SELECT * FROM signins WHERE date=? ORDER BY ts", (date,)).fetchall()
+    return {"date": date, "signins": [_signin_out(r) for r in rows]}
 
 
 _LAST_POLL: dict[str, float] = {}   # device -> when its agent last asked for work

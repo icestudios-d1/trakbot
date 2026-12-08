@@ -48,6 +48,12 @@ CREATE INDEX IF NOT EXISTS al_ts ON alerts(ts);
 CREATE TABLE IF NOT EXISTS groups(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, excluded INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS user_groups(user TEXT PRIMARY KEY, group_id INTEGER NOT NULL);
+-- Backup sign-ins from the agent's local page (127.0.0.1:7077/signin), used when the OMS is down. One per login per
+-- local day: the earliest click wins. ts = the PC's clock at the click; received = this server's clock on arrival;
+-- skew = received - the PC's clock when it sent it (how far off the PC's clock was, roughly).
+CREATE TABLE IF NOT EXISTS signins(
+  user TEXT NOT NULL, date TEXT NOT NULL, device TEXT NOT NULL, ts REAL NOT NULL, tz TEXT,
+  received REAL NOT NULL, skew REAL, PRIMARY KEY(user, date));
 """
 
 

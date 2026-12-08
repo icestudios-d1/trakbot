@@ -834,3 +834,32 @@ def test_served_scripts_carry_remote_uninstall_logic():
     assert "/api/agent/removal" in ps and "/api/agent/removal-state" in ps and "/uninstall.ps1" in ps
     sh = c.get("/install.sh", params={"key": "agent"}).text
     assert "/api/agent/removal" in sh and "/api/agent/removal-state" in sh and "/uninstall.sh" in sh
+
+
+def test_backup_signin_for_the_oms():
+    """An employee clicked "Sign in" on the agent's local page while the OMS was down. The OMS back end reads it."""
+    import time as _t
+    from cyril_server import app as appmod
+    appmod.OMS_TOKEN = "omstok"
+    O = {"Authorization": "Bearer omstok"}
+    now = _t.time()
+    body = {"user": "signer", "device": "PC-S1", "date": "2026-12-08", "ts": now - 600, "tz": "+05:30", "sent_at": now - 30}
+    assert c.post("/api/agent/signin", json=body).status_code == 401                   # agents only
+    assert c.post("/api/agent/signin", headers=K, json=body).status_code == 200
+    assert c.post("/api/agent/signin", headers=K, json={**body, "date": "8/12/2026"}).status_code == 422
+    # a later click (another PC, a resend) never moves the earliest one; an earlier one does
+    c.post("/api/agent/signin", headers=K, json={**body, "device": "PC-S2", "ts": now - 60})
+    r = c.get("/api/oms/signin", headers=O, params={"user": "signer", "date": "2026-12-08"}).json()
+    assert r["found"] and r["device"] == "PC-S1" and abs(r["time"] - (now - 600)) < 0.01 and r["tz"] == "+05:30"
+    assert 25 <= r["clock_skew_seconds"] <= 40 and r["iso"].endswith("+05:30")
+    c.post("/api/agent/signin", headers=K, json={**body, "device": "PC-S3", "ts": now - 900})
+    assert c.get("/api/oms/signin", headers=O, params={"user": "signer", "date": "2026-12-08"}).json()["device"] == "PC-S3"
+    # none that day / the whole day / who may ask
+    assert c.get("/api/oms/signin", headers=O, params={"user": "signer", "date": "2026-12-09"}).json() == \
+        {"found": False, "user": "signer", "date": "2026-12-09"}
+    assert [s["user"] for s in c.get("/api/oms/signin", headers=O, params={"date": "2026-12-08"}).json()["signins"]] == ["signer"]
+    assert c.get("/api/oms/signin", headers=A, params={"date": "2026-12-08"}).status_code == 200
+    assert c.get("/api/oms/signin", headers=K, params={"date": "2026-12-08"}).status_code == 401
+    assert c.get("/api/oms/signin", params={"date": "2026-12-08"}).status_code == 401
+    appmod.OMS_TOKEN = ""
+    assert c.get("/api/oms/signin", headers=O, params={"date": "2026-12-08"}).status_code == 401  # unset = closed

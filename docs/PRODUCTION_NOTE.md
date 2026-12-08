@@ -88,6 +88,7 @@ curl http://localhost:8000/api/health      # {"ok":true,...,"build":"xxxxxxxx"}
 | `CYRIL_WORK_START` / `CYRIL_WORK_END` | no | Hours of the dashboard's **Work** view (default `9:30` and `20:30`, viewer's local time; `H:MM` or decimal hours). |
 | `CYRIL_REQUIRE_SEALED` | no | `1` = refuse uploads that are not sealed (old agents). Turn on once *Install agents* shows 🔒 sealed on every PC. |
 | `CYRIL_PAYLOAD_KEY` | no | Base64 of the server's 32-byte private payload key. Normally leave empty: the server creates `payload.key` next to the database on first start. |
+| `CYRIL_OMS_TOKEN` | no | Bearer token the OMS back end uses to read backup sign-ins (`GET /api/oms/signin`, §7a). Empty = that endpoint is closed (the admin token also works). |
 | `CYRIL_OMS_ORIGINS` | no | Comma-separated web origins allowed to read the agent's **OMS Ping** (§7), default `https://office.icestudios.in`, which agents also have built in. Reaches agents through their 10-second poll. |
 | `CYRIL_CACHE_TTL` | no | Seconds the Overview/Employee report is cached (default `30`; `0` disables). |
 
@@ -317,6 +318,58 @@ If the fetch throws (connection refused) Cyril is not running on that computer.
 - **It is a convenience check, not proof.** A page can only trust what the browser tells it; a user could run a fake listener on port 7077. If OMS must *enforce* it, add a server-checked handshake: OMS gives the page a one-time nonce → page calls `/oms/ping?nonce=…` → OMS's back end asks the Cyril server (new endpoint) whether that device reported that nonce recently. Not built; say if you want it.
 - **Rollout:** needs the new agent build (GitHub Actions on merge to `main`, then `update.ps1`, PCs update ~03:00) (`https://office.icestudios.in` works with no setting; set `CYRIL_OMS_ORIGINS` only for other origins). Tests: `agent/tests/test_local_door.py`.
 
+
+## 7a. Backup sign-in — when the OMS or Cloudflare is down
+
+**The problem:** when the OMS (or Cloudflare in front of it) is down, nobody can sign in, and the day starts without a
+sign-in time.
+
+**What NetMon does:** the agent serves a one-button page on the PC itself, `http://127.0.0.1:7077/signin` (the same local
+listener the OMS Ping uses). The Windows installer puts a **NetMon Sign In** shortcut on every user's desktop (the uninstaller
+removes it). On Macs, bookmark the address. Because the page is served by the PC itself, it works with the OMS down,
+Cloudflare down, the Cyril server down, or no internet at all.
+
+- **What is captured:** only the time of the click (with the PC's time zone), plus the login and device that every report already
+  carries. The **first click of each local day counts**; later clicks change nothing, and the page then just shows
+  "Signed in today at 09:31:05".
+- **Where it goes:** `signin.json` next to the agent's queue (`ProgramData\NetMon\data`), so it survives restarts. Within about
+  10 seconds of the Cyril server being reachable it is sent to `POST /api/agent/signin`, stored in the `signins` table (one row per login per
+  date, earliest wins). Unsent days are never dropped from the PC; sent ones are kept 45 days.
+- **Safety:** the click is accepted only from the page itself (its `Origin` must be `http://127.0.0.1:7077`/`localhost`) and with a
+  loopback `Host`, so no website can sign someone in; the page cannot be framed by another site.
+
+**What the OMS does (your side).** Two ways to read it; use both:
+
+1. **In the browser, during the existing NetMon check.** The OMS Ping answer now has a `signin` field for today
+   (or for `?date=YYYY-MM-DD`):
+   ```js
+   const p = await (await fetch('http://127.0.0.1:7077/oms/ping?nonce=' + crypto.randomUUID(), {cache: 'no-store'})).json();
+   // p.signin === null, or {date: "2026-12-08", time: 1796701818.0, local: "09:31:05", tz: "+05:30", synced: true}
+   ```
+   Send `p.signin` along with the sign-in form so the back end can use it at once. This value comes through the browser, so
+   treat it as a hint and confirm it with (2).
+2. **Server to server (the trustworthy one).**
+   ```
+   GET https://<cyril-server>/api/oms/signin?user=<login>&date=2026-12-08
+   Authorization: Bearer <CYRIL_OMS_TOKEN>
+   → {"found": true, "user": "priya", "date": "2026-12-08", "device": "...", "time": 1796701818.0,
+      "iso": "2026-12-08T09:31:05+05:30", "tz": "+05:30", "received": 1796701830.2, "clock_skew_seconds": 1.3}
+   → {"found": false, "user": "priya", "date": "2026-12-08"}
+   ```
+   Leave out `user` to get every backup sign-in on that date (`{"date": ..., "signins": [...]}`), handy for a nightly
+   reconcile. `user` is the computer login NetMon reports (the same `user` the OMS Ping returns).
+
+   **The rule on the OMS:** when it records a sign-in (or reconciles a day), if a backup sign-in exists for that user and date,
+   discard the time it captured itself and use `time` from NetMon.
+
+**Limits to know:**
+- The time comes from the PC's clock. `clock_skew_seconds` says how far that clock was from the Cyril server's when the
+  sign-in was sent (positive = PC behind). If it is more than a minute or two, treat the time with suspicion. If the Cyril server
+  was also down, the sign-in only reaches it later; the OMS Ping copy is available at once.
+- Staff without local admin rights cannot change the clock; staff with admin rights could. Same position as §6.
+- It needs the new agent build (same rollout as any agent change). Older agents return no `signin` field and have no page.
+- Tests: `agent/tests/test_signin.py`, `server/tests/test_server.py::test_backup_signin_for_the_oms`.
+
 ---
 
 ## 8. Known gaps / to confirm
@@ -327,6 +380,7 @@ If the fetch throws (connection refused) Cyril is not running on that computer.
 - [ ] Code signing for `netmon.exe` / Mac binaries; SmartScreen/Gatekeeper/AV exclusions.
 - [ ] Pin the SeaweedFS image tag.
 - [ ] Individual admin accounts and an access log if policy needs one.
+- [ ] Set `CYRIL_OMS_TOKEN` and give it to the OMS back end (backup sign-in, §7a).
 - [ ] Set `CYRIL_OMS_ORIGINS` if OMS lives anywhere besides `https://office.icestudios.in`, then `CYRIL_REQUIRE_SEALED=1` once every PC shows 🔒 sealed.
 - [ ] An MDM profile to pre-approve Screen Recording/Automation on Macs.
 - [ ] Decide on the remaining hardening steps in §6 (no local admin for staff; SYSTEM-service split).

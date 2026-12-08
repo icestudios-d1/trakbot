@@ -4,6 +4,7 @@ Config via env vars, a --config JSON file (used by the Windows installer), or fl
 import argparse
 import base64
 import getpass
+import html
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from .core import (Aggregator, ShotSpool, Spool, classify_status, data_dir, deli
 from .platform.active_window import get_active_window, idle_seconds
 from .seal import make_sealer
 from .shots import ScreenshotThrottle, capture
+from .signin import SigninBook
 from .update import VERSION, check_and_apply
 
 SEAL = lambda obj: obj   # noqa: E731  set in main(): seals everything that is queued or sent (see seal.py)
@@ -33,6 +35,7 @@ log = logging.getLogger("cyril-agent")
 HEALTH_PATH: str | None = None   # set in main(): read by the machine-level updater, which fetches a fix if this stays red
 SHOT_SPOOL: ShotSpool | None = None   # set in main(): screenshots waiting for the server to come back
 LATEST = {"app": "", "title": "", "idle": False}   # what is in front right now (for "screenshot now")
+SIGNINS: SigninBook | None = None   # set in main(): the backup "Sign in" clicks (see signin.py)
 REMOVE_REQUESTED = threading.Event()   # set when the server orders this device uninstalled (see command_loop)
 
 # Health counters sent to the server after every flush, so the dashboard can show WHY websites or screenshots are
@@ -73,15 +76,61 @@ def device_id() -> str:
 
 
 OMS_PING_PATH = "/oms/ping"
+SIGNIN_PATH = "/signin"
+
+SIGNIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>NetMon Sign In</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f5f7;color:#1d2330;margin:0;
+display:flex;min-height:100vh;align-items:center;justify-content:center}
+main{background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.08);padding:32px 36px;max-width:440px;width:100%%}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#5b6475;margin:0 0 24px;font-size:14px}
+.clock{font-size:40px;font-weight:600;font-variant-numeric:tabular-nums;margin:0 0 4px}.date{color:#5b6475;margin:0 0 24px}
+button{font:inherit;font-weight:600;background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:12px 28px;
+cursor:pointer;width:100%%}button:hover{background:#1a5fd0}
+.done{background:#e8f6ec;border:1px solid #b7e2c3;border-radius:8px;padding:14px 16px}.done b{font-size:20px}
+.note{color:#5b6475;font-size:13px;margin:20px 0 0}.who{color:#5b6475;font-size:13px;margin:16px 0 0}
+</style></head><body><main>
+<h1>NetMon Sign In</h1><p class="sub">Use this only when the office sign-in site is not working.</p>
+<p class="clock" id="clock">%(clock)s</p><p class="date">%(date)s</p>
+%(body)s
+<p class="who">Computer login: <b>%(user)s</b></p>
+</main><script>
+(function(){var c=document.getElementById('clock');setInterval(function(){
+c.textContent=new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});},1000);})();
+</script></body></html>"""
+
+SIGNIN_FORM = """<form method="post" action="/signin"><button type="submit">Sign in</button></form>
+<p class="note">Only the time you click is recorded. The office sign-in site will use this time for today.</p>"""
+
+SIGNIN_DONE = """<div class="done">Signed in today at <b>%(local)s</b></div>
+<p class="note">%(sync)s The office sign-in site will use this time for today. You do not need to click again.</p>"""
+
+
+def _signin_page() -> bytes:
+    now = time.time()
+    today = SIGNINS.get() if SIGNINS is not None else None
+    if today:
+        sync = ("Saved and sent to the office server." if today["synced"] else
+                "Saved on this computer. It is sent to the office server as soon as that is reachable.")
+        body = SIGNIN_DONE % {"local": html.escape(today["local"]), "sync": sync}
+    else:
+        body = SIGNIN_FORM
+    lt = time.localtime(now)
+    return (SIGNIN_PAGE % {"clock": time.strftime("%H:%M:%S", lt), "date": time.strftime("%A, %d %B %Y", lt),
+                           "body": body, "user": html.escape(IDENT["user"] or "unknown")}).encode()
 
 
 class LocalDoor(BaseHTTPRequestHandler):
-    """The agent's only local door, bound to 127.0.0.1. One thing comes in:
+    """The agent's only local door, bound to 127.0.0.1. Two things:
     - GET /oms/ping   "OMS Ping": lets the company's sign-in site ask 'is the agent on this computer?'. Only origins the
                       admin listed (https://office.icestudios.in built in, plus server setting CYRIL_OMS_ORIGINS or
-                      "oms_origins" in config.json) can read the answer.
-    Nothing can be sent TO the agent through it: page addresses are read from the browser window itself (see
-    platform/browser_url.py), so there is no browser extension and no POST endpoint. Any POST gets 501.
+                      "oms_origins" in config.json) can read the answer. It includes today's backup sign-in, if any.
+    - GET/POST /signin  the backup "Sign in" page for when the OMS is down. A click records only its time (first click
+                      of the day counts). The POST is accepted only from the page itself (its Origin must be this
+                      door), so no website can sign anyone in.
+    Nothing else can be sent TO the agent: page addresses are read from the browser window itself (see
+    platform/browser_url.py), so there is no browser extension. Any other POST gets 501.
     Requests whose Host is not 127.0.0.1/localhost are refused (DNS-rebinding guard)."""
 
     def _origin(self) -> str:
@@ -89,6 +138,10 @@ class LocalDoor(BaseHTTPRequestHandler):
 
     def _host_ok(self) -> bool:
         return self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower() in ("127.0.0.1", "localhost")
+
+    def _own_origin(self, o: str) -> bool:
+        port = self.server.server_address[1]
+        return o in (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
 
     def _send(self, status: int, body: dict | None = None, origin: str = "") -> None:
         data = json.dumps(body).encode() if body is not None else b""
@@ -104,6 +157,17 @@ class LocalDoor(BaseHTTPRequestHandler):
         self.end_headers()
         if data:
             self.wfile.write(data)
+
+    def _send_page(self, data: bytes) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")   # no other site can frame the button and trick a click
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                         "script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_OPTIONS(self):
         o = self._origin()
@@ -121,18 +185,44 @@ class LocalDoor(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if not self._host_ok():
             return self._send(403)
+        if path in (SIGNIN_PATH, "/"):
+            return self._send_page(_signin_page())
         if path != OMS_PING_PATH:
             return self._send(404)
         o = self._origin()
         if o and o not in OMS_ORIGINS:      # some other website: it learns nothing (no CORS header, minimal body)
             return self._send(200, {"ok": True, "app": "NetMon"})
-        nonce = ""
+        nonce, day = "", None
         for part in query.split("&"):
             if part.startswith("nonce="):
                 nonce = part[6:70]
+            elif part.startswith("date=") and len(part) == 15:
+                day = part[5:]
+        signin = SIGNINS.get(day) if SIGNINS is not None else None
         self._send(200, {"ok": True, "app": "NetMon", "ping": "pong", "version": VERSION, "build": STATUS.get("build") or "",
                          "platform": STATUS.get("platform"), "device": IDENT["device"], "user": IDENT["user"],
-                         "sealed": bool(STATUS.get("sealed")), "time": time.time(), "nonce": nonce}, origin=o)
+                         "sealed": bool(STATUS.get("sealed")), "time": time.time(), "nonce": nonce,
+                         "signin": signin}, origin=o)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != SIGNIN_PATH:
+            return self._send(501)
+        if not self._host_ok() or not self._own_origin(self._origin()) or SIGNINS is None:
+            return self._send(403)
+        try:
+            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+            if n:
+                self.rfile.read(n)   # the form carries nothing we use: only the moment of the click
+            entry, new = SIGNINS.record()
+            if new:
+                log.info("backup sign-in recorded for %s at %s", entry["date"], entry["local"])
+        except OSError as e:
+            log.error("could not save backup sign-in: %r", e)
+            return self._send(500, {"ok": False, "error": "could not save the sign-in on this computer"})
+        self.send_response(303)
+        self.send_header("Location", SIGNIN_PATH)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, *a):
         pass
@@ -265,6 +355,19 @@ def send_screenshot(server: str, key: str, user: str, device: str, ts: float, ap
             log.error("could not queue screenshot on disk: %r", e)
 
 
+def send_signins(server: str, key: str, user: str, device: str) -> int:
+    """Upload backup sign-ins the server does not have yet. `sent_at` lets the server see how far this PC's clock is
+    from its own (a sign-in time is only as good as the clock it was read from). Returns how many were accepted."""
+    if SIGNINS is None:
+        return 0
+    n = 0
+    for e in SIGNINS.unsent():
+        if _post(server, "/api/agent/signin", key, {"user": user, "device": device, **e, "sent_at": time.time()}):
+            SIGNINS.mark_sent(e["date"])
+            n += 1
+    return n
+
+
 def command_loop(server: str, key: str, user: str, device: str, throttle: ScreenshotThrottle, shots_enabled: bool,
                  every: float = 10.0) -> None:
     """Background thread: ask the server every few seconds whether there is a "screenshot now" request, and pick up
@@ -288,6 +391,11 @@ def command_loop(server: str, key: str, user: str, device: str, throttle: Screen
                 OMS_ORIGINS.update(o.strip().rstrip("/") for o in cfg["oms_origins"] if isinstance(o, str))
             if cfg.get("screenshot_stable_every"):
                 throttle.stable_every = float(cfg["screenshot_stable_every"])
+            try:   # the server answered: hand over any backup sign-in it does not have yet
+                if send_signins(server, key, user, device):
+                    log.info("backup sign-in sent to the server")
+            except OSError as e:
+                log.error("could not send backup sign-in: %r", e)
             if SHOT_SPOOL is not None and SHOT_SPOOL.count():   # the server answered: resend what is waiting
                 sent = SHOT_SPOOL.drain(lambda pl: _post_status(server, "/api/screenshot", key, pl))
                 STATUS["shots_queued"] = SHOT_SPOOL.count()
@@ -448,8 +556,9 @@ def main():
 
     ddir = data_dir(a.config)
     spool_path = a.spool or os.path.join(ddir, "spool.jsonl")
-    global SHOT_SPOOL, HEALTH_PATH
+    global SHOT_SPOOL, HEALTH_PATH, SIGNINS
     HEALTH_PATH = os.path.join(ddir, "health.json")
+    SIGNINS = SigninBook(os.path.join(ddir, "signin.json"))
     SHOT_SPOOL = ShotSpool(os.path.join(ddir, "shots-pending"))
     STATUS["shots_queued"] = SHOT_SPOOL.count()
     setup_logging(a.log or os.path.join(ddir, "agent.log"))

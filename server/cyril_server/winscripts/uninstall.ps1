@@ -57,6 +57,12 @@ foreach ($d in $dirs) {
     } else { Row $d $true "was not present" }
 }
 
+# The backup sign-in shortcut the installer put on every user's desktop.
+$signinLink = Join-Path ([Environment]::GetFolderPath("CommonDesktopDirectory")) "NetMon Sign In.url"
+if (Test-Path $signinLink) {
+    try { Remove-Item -Force $signinLink; Row $signinLink $true "deleted" } catch { Row $signinLink $false $_.Exception.Message; $failures++ }
+}
+
 # Local spool/log live in the profile of whoever ran the agent (SYSTEM for the scheduled task).
 $profiles = @("$env:SystemRoot\System32\config\systemprofile", $env:USERPROFILE)
 foreach ($pr in $profiles) {
